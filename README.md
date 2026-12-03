@@ -1,2 +1,2 @@
-# redis-go
+# Godis
 Redis rewritten in Go

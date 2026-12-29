@@ -12,7 +12,7 @@ type blpopResult struct {
 }
 
 type waiter struct {
-	ch      chan blpopResult
+	ch chan blpopResult
 	claimed bool
 }
 

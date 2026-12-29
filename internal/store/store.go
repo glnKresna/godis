@@ -2,11 +2,17 @@ package store
 
 import (
 	"errors"
+	"math"
+	"path"
+	"strconv"
 	"sync"
 	"time"
 )
 
-var ErrWrongType = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+var (
+	ErrWrongType  = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+	ErrNotInteger = errors.New("ERR value is not an integer or out of range")
+)
 
 type valueType uint8
 
@@ -23,16 +29,48 @@ type entry struct {
 }
 
 type Store struct {
-	mu      sync.RWMutex
-	data    map[string]*entry
-	waiters map[string][]*waiter
+	mu       sync.RWMutex
+	data     map[string]*entry
+	waiters  map[string][]*waiter
+	versions map[string]uint64
 }
 
 func NewStore() *Store {
 	return &Store{
-		data:    make(map[string]*entry),
-		waiters: make(map[string][]*waiter),
+		data:     make(map[string]*entry),
+		waiters:  make(map[string][]*waiter),
+		versions: make(map[string]uint64),
 	}
+}
+
+// touch advances a key's monotonic mutation version so WATCH checks catch
+// every write, including ABA updates (A -> B -> A) and deletes.
+// Caller must hold s.mu.Lock().
+func (s *Store) touch(key string) {
+	s.versions[key]++
+}
+
+// KeyVersion returns the current mutation version for key.
+func (s *Store) KeyVersion(key string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.versions[key]
+}
+
+// AnyModified reports whether any key in watched has been touched since its
+// recorded version.
+func (s *Store) AnyModified(watched map[string]uint64) bool {
+	if len(watched) == 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for key, ver := range watched {
+		if s.versions[key] != ver {
+			return true
+		}
+	}
+	return false
 }
 
 // withReadLock runs fn under RLock for live/missing keys, upgrading to Lock
@@ -67,17 +105,44 @@ func (s *Store) lookup(key string) (*entry, bool) {
 }
 
 func (s *Store) Set(key, val string, ttl time.Duration) {
-	item := &entry{
-		typ: ValString,
-		str: val,
-	}
+	var expiresAt time.Time
 	if ttl > 0 {
-		item.expiresAt = time.Now().Add(ttl)
+		expiresAt = time.Now().Add(ttl)
+	}
+	s.SetWithExpiry(key, val, expiresAt)
+}
+
+func (s *Store) SetWithExpiry(key, val string, expiresAt time.Time) {
+	item := &entry{
+		typ:       ValString,
+		str:       val,
+		expiresAt: expiresAt,
 	}
 
 	s.mu.Lock()
 	s.data[key] = item
+	s.touch(key)
 	s.mu.Unlock()
+}
+
+func (s *Store) Keys(pattern string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var keys []string
+	for k := range s.data {
+		if _, ok := s.lookup(k); !ok {
+			continue
+		}
+		if pattern == "*" {
+			keys = append(keys, k)
+			continue
+		}
+		if matched, err := path.Match(pattern, k); err == nil && matched {
+			keys = append(keys, k)
+		}
+	}
+	return keys
 }
 
 func (s *Store) Get(key string) (string, bool, error) {
@@ -106,8 +171,43 @@ func (s *Store) Del(keys ...string) int {
 	for _, key := range keys {
 		if _, ok := s.lookup(key); ok {
 			delete(s.data, key)
+			s.touch(key)
 			deleted++
 		}
 	}
 	return deleted
+}
+
+func (s *Store) Incr(key string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	item, ok := s.lookup(key)
+	if ok && item.typ != ValString {
+		return 0, ErrWrongType
+	}
+
+	// Key doesn't exist yet -> create a new &entry
+	if !ok {
+		s.data[key] = &entry{
+			typ: ValString,
+			str: "1",
+		}
+		s.touch(key)
+		return 1, nil
+	}
+
+	// Key already exists -> parse, validate, and mutate
+	val, err := strconv.ParseInt(item.str, 10, 64)
+	if err != nil {
+		return 0, ErrNotInteger
+	}
+	if val == math.MaxInt64 {
+		return 0, ErrNotInteger
+	}
+
+	val++
+	item.str = strconv.FormatInt(val, 10)
+	s.touch(key)
+	return val, nil
 }

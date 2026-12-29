@@ -10,65 +10,76 @@ import (
 
 const (
 	maxArrayLen = 1_048_576         // Redis default multibulk element limit (1M)
-	maxBulkLen  = 512 * 1024 * 1024 // Redis default bulk string limit (512MB)
+	MaxBulkLen  = 512 * 1024 * 1024 // Redis default bulk string limit (512MB)
 )
 
 type ProtocolError string
+
 func (e ProtocolError) Error() string { return string(e) }
 
 func ParseRESP(r *bufio.Reader) ([]string, error) {
-	line, err := readCRLFLine(r)
+	args, _, err := ParseWithCount(r)
+	return args, err
+}
+
+// ParseWithCount parses a single RESP array command and returns its arguments
+// along with the exact number of wire bytes consumed.
+func ParseWithCount(r *bufio.Reader) ([]string, int64, error) {
+	line, err := ReadCRLFLine(r)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	consumed := int64(len(line) + 2)
 
 	if len(line) == 0 || line[0] != '*' {
-		return nil, ProtocolError("expected '*'")
+		return nil, 0, ProtocolError("expected '*'")
 	}
 
 	if line[1:] == "-1" {
-		return nil, nil
+		return nil, consumed, nil
 	}
 
-	count, err := parseStrictLength(line[1:], maxArrayLen)
+	count, err := ParseStrictLength(line[1:], maxArrayLen)
 	if err != nil {
-		return nil, ProtocolError("invalid multibulk length")
+		return nil, 0, ProtocolError("invalid multibulk length")
 	}
 	if count == 0 {
-		return nil, nil
+		return nil, consumed, nil
 	}
 
 	args := make([]string, 0, count)
 	for i := 0; i < count; i++ {
-		lenLine, err := readCRLFLine(r)
+		lenLine, err := ReadCRLFLine(r)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
+		consumed += int64(len(lenLine) + 2)
 
 		if len(lenLine) == 0 || lenLine[0] != '$' {
-			return nil, ProtocolError("expected '$'")
+			return nil, 0, ProtocolError("expected '$'")
 		}
 
-		strLen, err := parseStrictLength(lenLine[1:], maxBulkLen)
+		strLen, err := ParseStrictLength(lenLine[1:], MaxBulkLen)
 		if err != nil {
-			return nil, ProtocolError("invalid bulk length")
+			return nil, 0, ProtocolError("invalid bulk length")
 		}
 
 		payload := make([]byte, strLen+2)
 		if _, err := io.ReadFull(r, payload); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
+		consumed += int64(len(payload))
 		if payload[strLen] != '\r' || payload[strLen+1] != '\n' {
-			return nil, ProtocolError("invalid bulk string terminator")
+			return nil, 0, ProtocolError("invalid bulk string terminator")
 		}
 
 		args = append(args, string(payload[:strLen]))
 	}
 
-	return args, nil
+	return args, consumed, nil
 }
 
-func readCRLFLine(r *bufio.Reader) (string, error) {
+func ReadCRLFLine(r *bufio.Reader) (string, error) {
 	line, err := r.ReadString('\n')
 	if err != nil {
 		return "", err
@@ -79,7 +90,7 @@ func readCRLFLine(r *bufio.Reader) (string, error) {
 	return strings.TrimSuffix(line, "\r\n"), nil
 }
 
-func parseStrictLength(s string, max int) (int, error) {
+func ParseStrictLength(s string, max int) (int, error) {
 	if len(s) == 0 {
 		return 0, errors.New("empty length")
 	}

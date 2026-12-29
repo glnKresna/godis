@@ -12,7 +12,7 @@ type blpopResult struct {
 }
 
 type waiter struct {
-	ch chan blpopResult
+	ch      chan blpopResult
 	claimed bool
 }
 
@@ -32,6 +32,9 @@ func (s *Store) RPush(key string, elements ...string) (int, error) {
 			s.data[key] = item
 		}
 		item.list = append(item.list, remaining...)
+	}
+	if handedOff > 0 || len(remaining) > 0 {
+		s.touch(key)
 	}
 
 	currentLen := 0
@@ -58,6 +61,9 @@ func (s *Store) LPush(key string, elements ...string) (int, error) {
 			s.data[key] = item
 		}
 		item.list = append(remaining, item.list...)
+	}
+	if handedOff > 0 || len(remaining) > 0 {
+		s.touch(key)
 	}
 
 	currentLen := 0
@@ -216,6 +222,9 @@ func (s *Store) LPopMany(key string, count int) ([]string, bool, error) {
 	if len(item.list) == 0 {
 		delete(s.data, key)
 	}
+	if count > 0 {
+		s.touch(key)
+	}
 	return popped, true, nil
 }
 
@@ -246,6 +255,9 @@ func (s *Store) RPopMany(key string, count int) ([]string, bool, error) {
 	item.list = item.list[:n-count]
 	if len(item.list) == 0 {
 		delete(s.data, key)
+	}
+	if count > 0 {
+		s.touch(key)
 	}
 	return popped, true, nil
 }
@@ -284,6 +296,7 @@ func (s *Store) bpop(ctx context.Context, keys []string, timeout time.Duration, 
 			if len(item.list) == 0 {
 				delete(s.data, key)
 			}
+			s.touch(key)
 			s.mu.Unlock()
 			return key, popped, true, nil
 		}

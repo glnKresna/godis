@@ -13,7 +13,7 @@ import (
 	"github.com/glnkresna/godis/internal/store"
 )
 
-func executeCommand(ctx context.Context, args []string, s *store.Store) resp.RespValue {
+func executeCommand(ctx context.Context, args []string, s *store.Store, cfg ServerConfig, hub *ReplicaHub) resp.RespValue {
 	switch strings.ToUpper(args[0]) {
 	case "PING":
 		return handlePing(args)
@@ -41,6 +41,20 @@ func executeCommand(ctx context.Context, args []string, s *store.Store) resp.Res
 		return handleBLPop(ctx, args, s)
 	case "BRPOP":
 		return handleBRPop(ctx, args, s)
+	case "INCR":
+		return handleIncr(args, s)
+	case "INFO":
+		return handleInfo(args, cfg)
+	case "REPLCONF":
+		return handleReplConf(args)
+	case "PSYNC":
+		return handlePSync(args, cfg)
+	case "WAIT":
+		return handleWait(ctx, args, hub)
+	case "CONFIG":
+		return handleConfig(args, cfg)
+	case "KEYS":
+		return handleKeys(args, s)
 	default:
 		return resp.ErrResponse(fmt.Sprintf("unknown command '%s'", args[0]))
 	}
@@ -78,7 +92,7 @@ func handleSet(args []string, s *store.Store) resp.RespValue {
 		if err != nil || res <= 0 {
 			return resp.ErrResponse("invalid expire time in 'set' command")
 		}
-		
+
 		switch option {
 		case "PX":
 			ttl = time.Duration(res) * time.Millisecond
@@ -282,13 +296,79 @@ func handleBRPop(ctx context.Context, args []string, s *store.Store) resp.RespVa
 	return resp.BulkArray([]string{matchedKey, popped})
 }
 
+func handleIncr(args []string, s *store.Store) resp.RespValue {
+	if len(args) != 2 {
+		return resp.ErrResponse("wrong number of arguments for 'incr' command")
+	}
+
+	n, err := s.Incr(args[1])
+	if err != nil {
+		return storeError(err)
+	}
+
+	return resp.Integer(int(n))
+}
+
+func handleInfo(args []string, cfg ServerConfig) resp.RespValue {
+	if len(args) > 2 {
+		return resp.ErrResponse("wrong number of arguments for 'info' command")
+	}
+	if len(args) == 1 || strings.ToLower(args[1]) == "replication" {
+		return resp.BulkString(cfg.replicationInfo())
+	}
+	return resp.BulkString("")
+}
+
+func handleReplConf(args []string) resp.RespValue {
+	if len(args) < 2 {
+		return resp.ErrResponse("wrong number of arguments for 'replconf' command")
+	}
+	return resp.SimpleString("OK")
+}
+
+func handlePSync(args []string, cfg ServerConfig) resp.RespValue {
+	if len(args) != 3 {
+		return resp.ErrResponse("wrong number of arguments for 'psync' command")
+	}
+	return resp.SimpleString(fmt.Sprintf("FULLRESYNC %s %d", cfg.masterReplID, cfg.masterReplOffset))
+}
+
+func handleWait(ctx context.Context, args []string, hub *ReplicaHub) resp.RespValue {
+	if len(args) != 3 {
+		return resp.ErrResponse("wrong number of arguments for 'wait' command")
+	}
+	numReplicas, err := strconv.Atoi(args[1])
+	if err != nil || numReplicas < 0 {
+		return resp.ErrResponse("value is not an integer or out of range")
+	}
+	timeoutMs, err := strconv.ParseInt(args[2], 10, 64)
+	if err != nil || timeoutMs < 0 {
+		return resp.ErrResponse("value is not an integer or out of range")
+	}
+	return resp.Integer(hub.wait(ctx, numReplicas, time.Duration(timeoutMs)*time.Millisecond))
+}
+
+func handleKeys(args []string, s *store.Store) resp.RespValue {
+	if len(args) != 2 {
+		return resp.ErrResponse("wrong number of arguments for 'keys' command")
+	}
+	return resp.BulkArray(s.Keys(args[1]))
+}
+
 func wrongTypeResponse() resp.RespValue {
 	return resp.RawError(store.ErrWrongType.Error())
+}
+
+func notIntegerResponse() resp.RespValue {
+	return resp.RawError(store.ErrNotInteger.Error())
 }
 
 func storeError(err error) resp.RespValue {
 	if errors.Is(err, store.ErrWrongType) {
 		return wrongTypeResponse()
+	}
+	if errors.Is(err, store.ErrNotInteger) {
+		return notIntegerResponse()
 	}
 	return resp.ErrResponse(err.Error())
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strconv"
 
 	"github.com/glnkresna/godis/internal/resp"
 	"github.com/glnkresna/godis/internal/store"
@@ -15,10 +16,15 @@ type parsedCommand struct {
 	err  error
 }
 
-func HandleConnection(ctx context.Context, conn net.Conn, s *store.Store) {
+func HandleConnection(ctx context.Context, conn net.Conn, s *store.Store, cfg ServerConfig, hub *ReplicaHub) {
 	connCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	defer conn.Close()
+
+	var rc *replicaConn
+	defer func() {
+		hub.unregister(rc)
+	}()
 
 	go func() {
 		<-connCtx.Done()
@@ -27,6 +33,7 @@ func HandleConnection(ctx context.Context, conn net.Conn, s *store.Store) {
 
 	reader := bufio.NewReader(conn)
 	cmdCh := make(chan parsedCommand)
+	tx := newTxState()
 
 	go func() {
 		defer close(cmdCh)
@@ -67,13 +74,30 @@ func HandleConnection(ctx context.Context, conn net.Conn, s *store.Store) {
 			if len(cmd.args) == 0 {
 				continue
 			}
+			if rc != nil && isReplConfAck(cmd.args) {
+				if offset, err := strconv.ParseInt(cmd.args[2], 10, 64); err == nil {
+					hub.recordAck(rc, offset)
+				}
+				continue
+			}
 
-			val := executeCommand(connCtx, cmd.args, s)
+			wasInMulti := tx.inMulti
+			val := tx.handle(connCtx, cmd.args, s, cfg, hub)
 			if connCtx.Err() != nil {
 				return
 			}
 			if _, err := conn.Write(resp.EncodeRESP(val)); err != nil {
 				return
+			}
+			if isFullResync(cmd.args, val) {
+				if _, err := conn.Write(encodeRDBPayload(emptyRDB)); err != nil {
+					return
+				}
+				rc = hub.register(conn)
+				continue
+			}
+			if !wasInMulti && val.Type() != resp.TypeError && isWriteCommand(cmd.args) {
+				hub.propagate(cmd.args)
 			}
 		}
 	}

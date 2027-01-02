@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
 
@@ -14,13 +15,26 @@ import (
 )
 
 func main() {
+	cfg, err := server.ParseConfig(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to parse flags: %v\n", err)
+		os.Exit(1)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	s := store.NewStore()
 
-	l, err := net.Listen("tcp", "0.0.0.0:6379")
+	s := store.NewStore()
+	if err := server.LoadRDB(cfg, s); err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to load RDB file: %v\n", err)
+		os.Exit(1)
+	}
+	hub := server.NewReplicaHub()
+
+	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(cfg.Port))
+	l, err := net.Listen("tcp", addr)
 	if err != nil {
-		fmt.Println("Failed to bind to port 6379")
+		fmt.Printf("Failed to bind to port %d\n", cfg.Port)
 		os.Exit(1)
 	}
 
@@ -30,6 +44,14 @@ func main() {
 	}()
 
 	var wg sync.WaitGroup
+	if cfg.Role == "slave" {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			server.StartReplica(ctx, cfg, s)
+		}()
+	}
+
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -45,7 +67,7 @@ func main() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			server.HandleConnection(ctx, conn, s)
+			server.HandleConnection(ctx, conn, s, cfg, hub)
 		}()
 	}
 }
